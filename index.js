@@ -156,17 +156,161 @@ function normalizeModel(m) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// Vision / images
+// ─────────────────────────────────────────────────────────────
+const MAX_IMAGE_BYTES = parseInt(process.env.KIRO_IMAGE_MAX_BYTES || `${20 * 1024 * 1024}`);
+const IMAGE_FETCH_ENABLED = (process.env.KIRO_IMAGE_FETCH ?? "1") !== "0";
+const IMAGE_FETCH_TIMEOUT_MS = parseInt(process.env.KIRO_IMAGE_FETCH_TIMEOUT_MS || "10000");
+const IMAGE_FETCH_MAX_REDIRECTS = 3;
+
+const MIME_TO_IMAGE_FORMAT = {
+  "image/jpeg": "jpeg",
+  "image/jpg": "jpeg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/bmp": "bmp"
+};
+
+function detectImageMimeFromBytes(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0xFF && buf[1] === 0xD8) return "image/jpeg";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 &&
+      buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) return "image/png";
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+      (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) return "image/gif";
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+      buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return "image/webp";
+  if (buf[0] === 0x42 && buf[1] === 0x4D) return "image/bmp";
+  return null;
+}
+
+function parseDataUrl(url) {
+  if (typeof url !== "string") return null;
+  const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/i.exec(url);
+  if (!m || !m[2]) return null;
+  return { mime: (m[1] || "").toLowerCase(), b64: m[3] };
+}
+
+function makeKiroImage(mime, b64) {
+  if (!b64) return null;
+  let fmt = MIME_TO_IMAGE_FORMAT[(mime || "").toLowerCase()];
+  if (!fmt) {
+    try {
+      const sniffed = detectImageMimeFromBytes(Buffer.from(b64, "base64").slice(0, 16));
+      if (sniffed) fmt = MIME_TO_IMAGE_FORMAT[sniffed];
+    } catch {}
+  }
+  if (!fmt) {
+    console.error(`[KIRO] image dropped: unsupported media type "${mime}"`);
+    return null;
+  }
+  const approxBytes = Math.floor(b64.length * 3 / 4);
+  if (approxBytes > MAX_IMAGE_BYTES) {
+    console.error(`[KIRO] image dropped: ~${approxBytes}B exceeds MAX_IMAGE_BYTES=${MAX_IMAGE_BYTES}`);
+    return null;
+  }
+  return { format: fmt, source: { bytes: b64 } };
+}
+
+function fetchUrlToBuffer(url, depth = 0) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+    const client = /^https:/i.test(url) ? https : http;
+
+    const req = client.get(url, (resp) => {
+      const loc = resp.headers && resp.headers.location;
+      if (resp.statusCode >= 300 && resp.statusCode < 400 && loc) {
+        resp.resume();
+        if (depth >= IMAGE_FETCH_MAX_REDIRECTS) return done(reject, new Error("too many redirects"));
+        const next = /^https?:/i.test(loc) ? loc : new URL(loc, url).toString();
+        fetchUrlToBuffer(next, depth + 1).then(v => done(resolve, v), e => done(reject, e));
+        return;
+      }
+      if (resp.statusCode !== 200) {
+        resp.resume();
+        return done(reject, new Error(`HTTP ${resp.statusCode}`));
+      }
+
+      const chunks = [];
+      let total = 0;
+      resp.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > MAX_IMAGE_BYTES) {
+          resp.destroy();
+          req.destroy();
+          return done(reject, new Error(`image too large (> ${MAX_IMAGE_BYTES}B)`));
+        }
+        chunks.push(chunk);
+      });
+      resp.on("end", () => {
+        const mime = ((resp.headers && resp.headers["content-type"]) || "").split(";")[0].trim().toLowerCase();
+        done(resolve, { buf: Buffer.concat(chunks), mime });
+      });
+      resp.on("error", err => done(reject, err));
+    });
+
+    req.setTimeout(IMAGE_FETCH_TIMEOUT_MS, () => req.destroy(new Error("image fetch timeout")));
+    req.on("error", err => done(reject, err));
+  });
+}
+
+async function resolveImageSources(messages) {
+  if (!Array.isArray(messages) || !IMAGE_FETCH_ENABLED) return;
+  for (const msg of messages) {
+    if (!msg || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (!part || part.type !== "image" || !part.source) continue;
+      const source = part.source;
+      if (source.type !== "url" || typeof source.url !== "string" || !/^https?:/i.test(source.url)) continue;
+
+      try {
+        const { buf, mime } = await fetchUrlToBuffer(source.url);
+        const finalMime = MIME_TO_IMAGE_FORMAT[mime] ? mime : detectImageMimeFromBytes(buf);
+        if (!finalMime) {
+          console.error(`[KIRO] image skipped (unknown mime): ${source.url}`);
+          continue;
+        }
+        source.type = "base64";
+        source.media_type = finalMime;
+        source.data = buf.toString("base64");
+        delete source.url;
+      } catch (e) {
+        console.error(`[KIRO] image fetch failed (${source.url}): ${e.message}`);
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
 // Anthropic content helpers
 // ─────────────────────────────────────────────────────────────
 function flattenAnthropicContent(content) {
-  if (typeof content === "string") return { text: content, toolUses: [], toolResults: [] };
-  if (!Array.isArray(content)) return { text: "", toolUses: [], toolResults: [] };
+  if (typeof content === "string") return { text: content, toolUses: [], toolResults: [], images: [] };
+  if (!Array.isArray(content)) return { text: "", toolUses: [], toolResults: [], images: [] };
   let text = "";
-  const toolUses = [], toolResults = [];
+  const toolUses = [], toolResults = [], images = [];
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
     if (block.type === "text") text += (block.text || "") + "\n";
     else if (block.type === "tool_use") toolUses.push({ id: block.id, name: block.name, input: block.input || {} });
+    else if (block.type === "image" && block.source) {
+      const source = block.source;
+      if (source.type === "base64" && source.data) {
+        const parsed = parseDataUrl(source.data);
+        const img = parsed ? makeKiroImage(parsed.mime, parsed.b64) : makeKiroImage(source.media_type || "", source.data);
+        if (img) images.push(img);
+      } else if (source.type === "url" && typeof source.url === "string") {
+        const parsed = parseDataUrl(source.url);
+        if (parsed) {
+          const img = makeKiroImage(parsed.mime, parsed.b64);
+          if (img) images.push(img);
+        } else {
+          console.error("[KIRO] image.source.url not inlined as data URL, skipping");
+        }
+      }
+    }
     else if (block.type === "tool_result") {
       let rc;
       if (typeof block.content === "string") rc = block.content;
@@ -175,7 +319,7 @@ function flattenAnthropicContent(content) {
       toolResults.push({ tool_use_id: block.tool_use_id, content: rc, is_error: !!block.is_error });
     }
   }
-  return { text: text.trim(), toolUses, toolResults };
+  return { text: text.trim(), toolUses, toolResults, images };
 }
 
 function tryParseJson(s) { try { return JSON.parse(s); } catch { return { result: s }; } }
@@ -221,7 +365,7 @@ function anthropicToKiro(body, overrideModel, instructionsHeader) {
   let pendingUserMessage = null, pendingAssistantMessage = null, pendingToolResults = [];
 
   for (const msg of messages) {
-    const { text, toolUses, toolResults } = flattenAnthropicContent(msg.content);
+    const { text, toolUses, toolResults, images } = flattenAnthropicContent(msg.content);
     if (msg.role === "user") {
       if (pendingAssistantMessage) { history.push({ assistantResponseMessage: pendingAssistantMessage }); pendingAssistantMessage = null; }
       if (pendingToolResults.length) {
@@ -234,14 +378,22 @@ function anthropicToKiro(body, overrideModel, instructionsHeader) {
         for (const tr of toolResults)
           pendingToolResults.push({ toolUseId: normalizeToolUseId(tr.tool_use_id), content: [{ json: tryParseJson(tr.content) }], status: tr.is_error ? "error" : "success" });
       }
-      if (text) pendingUserMessage = { content: text, userInputMessageContext: {}, origin: "KIRO_CLI", modelId: model };
-      else if (toolResults.length && !pendingUserMessage) pendingUserMessage = { content: "", userInputMessageContext: {}, origin: "KIRO_CLI", modelId: model };
+      if (text || images.length) {
+        pendingUserMessage = { content: text, userInputMessageContext: {}, origin: "KIRO_CLI", modelId: model };
+        if (images.length) pendingUserMessage.images = images;
+      } else if (toolResults.length && !pendingUserMessage) {
+        pendingUserMessage = { content: "", userInputMessageContext: {}, origin: "KIRO_CLI", modelId: model };
+      }
     } else if (msg.role === "assistant") {
       if (pendingAssistantMessage) { history.push({ assistantResponseMessage: pendingAssistantMessage }); pendingAssistantMessage = null; }
       if (pendingToolResults.length) {
         const kept = filterOrphanToolResults(pendingToolResults, lastAssistantToolIds(history));
-        if (kept.length) history.push({ userInputMessage: { content: pendingUserMessage ? pendingUserMessage.content : "", userInputMessageContext: { toolResults: kept }, origin: "KIRO_CLI", modelId: model } });
-        else if (pendingUserMessage && pendingUserMessage.content) history.push({ userInputMessage: { ...pendingUserMessage } });
+        if (kept.length) {
+          const merged = { content: pendingUserMessage ? pendingUserMessage.content : "", userInputMessageContext: { toolResults: kept }, origin: "KIRO_CLI", modelId: model };
+          if (pendingUserMessage?.images?.length) merged.images = pendingUserMessage.images;
+          history.push({ userInputMessage: merged });
+        }
+        else if (pendingUserMessage && (pendingUserMessage.content || pendingUserMessage.images?.length)) history.push({ userInputMessage: { ...pendingUserMessage } });
         pendingToolResults = []; pendingUserMessage = null;
       } else if (pendingUserMessage) { history.push({ userInputMessage: pendingUserMessage }); pendingUserMessage = null; }
       const assistantMsg = { messageId: crypto.randomUUID(), content: text };
@@ -264,10 +416,14 @@ function anthropicToKiro(body, overrideModel, instructionsHeader) {
   if (pendingUserMessage) {
     let content = pendingUserMessage.content;
     if (systemPrompt && history.length === 0) content = systemPrompt + "\n\n" + content;
-    if (!content) content = userContext.toolResults ? "continue" : ".";
-    currentMessage = { userInputMessage: { content, userInputMessageContext: userContext, origin: "KIRO_CLI", modelId: model } };
+    if (!content && !pendingUserMessage.images?.length) content = userContext.toolResults ? "continue" : ".";
+    const uim = { content, userInputMessageContext: userContext, origin: "KIRO_CLI", modelId: model };
+    if (pendingUserMessage.images?.length) uim.images = pendingUserMessage.images;
+    currentMessage = { userInputMessage: uim };
   } else if (pendingToolResults.length) {
-    currentMessage = { userInputMessage: { content: "continue", userInputMessageContext: userContext, origin: "KIRO_CLI", modelId: model } };
+    const uim = { content: "continue", userInputMessageContext: userContext, origin: "KIRO_CLI", modelId: model };
+    if (pendingUserMessage?.images?.length) uim.images = pendingUserMessage.images;
+    currentMessage = { userInputMessage: uim };
   } else {
     currentMessage = { userInputMessage: { content: systemPrompt || ".", userInputMessageContext: userContext, origin: "KIRO_CLI", modelId: model } };
   }
@@ -307,6 +463,8 @@ function kiroAttempt(body, tokenData) {
 
 // Retry + fallback loop. Returns { ok, proxyRes, usedModel } or { ok:false, statusCode, body, usedModel }
 async function sendWithRetry(parsed, tokenData, instructionsHeader) {
+  try { await resolveImageSources(parsed.messages); } catch (e) { console.error("[KIRO] image prefetch error:", e.message); }
+
   const requestedModel = normalizeModel(parsed.model);
   const chain = fallbackFor(requestedModel);
   let lastErr = null;

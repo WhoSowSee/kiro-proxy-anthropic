@@ -46,6 +46,7 @@ Details, environment overrides, uninstall: see [install/README.md](install/READM
 - ✅ `POST /v1/messages` — full Anthropic Messages API (streaming + non-streaming)
 - ✅ Proper Anthropic SSE events: `message_start`, `content_block_start/delta/stop`, `message_delta`, `message_stop`
 - ✅ **Tool use** in Anthropic native format (`tool_use`, `tool_result` blocks, `input_json_delta` streaming)
+- ✅ **Vision / images** — Anthropic `image` blocks with base64 data and remote `http(s)://` URLs
 - ✅ System prompts (string or array of content blocks)
 - ✅ Multi-turn history with Anthropic `content` arrays
 - ✅ Model aliases — `claude-opus-4-5-20250514` maps to Kiro's `claude-opus-4.5`, etc.
@@ -308,7 +309,7 @@ Run both simultaneously if you need both APIs.
 
 ## Limits
 
-- **Vision / images**: not implemented yet
+- **Vision / images**: supports Anthropic `image` blocks with `source.type: "base64"` or remote `source.type: "url"`; formats: `jpeg`, `png`, `gif`, `webp`, `bmp`
 - **Extended thinking** (Opus 4.7 adaptive thinking): not exposed as `thinking` blocks
 - **Rate limits**: whatever Kiro's credit pool allows
 - **Prompt caching blocks** (`cache_control`): accepted but not propagated (Kiro has its own server-side caching)
@@ -321,6 +322,9 @@ Run both simultaneously if you need both APIs.
 | `KIRO_DB_PATH` | auto | Override path to Kiro CLI SQLite DB. |
 | `KIRO_DUMP_DIR` | `os.tmpdir()` | Where 400-error debug dumps are written. |
 | `KIRO_PROXY_INSTRUCTIONS_CONFIG` | auto | Path to custom `system-instructions.json`. |
+| `KIRO_IMAGE_FETCH` | `1` | Set to `0` to disable fetching remote image URLs. |
+| `KIRO_IMAGE_MAX_BYTES` | `20971520` | Max bytes per image (20 MB default). |
+| `KIRO_IMAGE_FETCH_TIMEOUT_MS` | `10000` | Timeout for a single remote image fetch. |
 
 ## License
 

@@ -61,7 +61,7 @@ Response:
 
 ```json
 {
-  "content": "user text (may be empty when only toolResults are sent)",
+  "content": "user text (may be empty when only images/toolResults are sent)",
   "userInputMessageContext": {
     "envState": {
       "operatingSystem": "linux",
@@ -70,10 +70,20 @@ Response:
     "tools": [...],         // first turn (tool definitions)
     "toolResults": [...]    // when replying to a tool_use from the assistant
   },
+  "images": [               // optional, when the user sent image inputs
+    {
+      "format": "png",      // jpeg | png | gif | webp | bmp
+      "source": { "bytes": "<base64-encoded-image>" }
+    }
+  ],
   "origin": "KIRO_CLI",
   "modelId": "auto"
 }
 ```
+
+`images` is also valid on history `userInputMessage` entries. The Anthropic
+proxy converts `image` blocks to this shape and can prefetch remote `http(s)`
+image URLs into base64 before sending the request to Kiro.
 
 ### tools
 

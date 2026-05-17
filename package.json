@@ -4,7 +4,8 @@
   "description": "Anthropic Messages API compatible local proxy for Kiro CLI (Amazon CodeWhisperer) — drop-in replacement for Anthropic API with free Kiro-backed Claude models",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test"
   },
   "dependencies": {
     "better-sqlite3": "^11.0.0"
