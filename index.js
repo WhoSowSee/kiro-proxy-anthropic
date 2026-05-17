@@ -349,6 +349,13 @@ function buildKiroRequestTooLargeHint(body, outgoingBytes, historyLen) {
   return null;
 }
 
+function thinkingCompatibilityNotice(body) {
+  if (body?.thinking?.type === "enabled") {
+    return "Kiro upstream does not expose Anthropic thinking blocks; answering without signed thinking content.";
+  }
+  return null;
+}
+
 function normalizeModel(m) {
   if (!m) return "auto";
   if (VALID_MODELS.has(m)) return m;
@@ -509,6 +516,9 @@ function flattenAnthropicContent(content) {
     if (!block || typeof block !== "object") continue;
     if (block.type === "text") text += (block.text || "") + "\n";
     else if (block.type === "tool_use") toolUses.push({ id: block.id, name: block.name, input: block.input || {} });
+    else if (block.type === "thinking" || block.type === "redacted_thinking") {
+      continue;
+    }
     else if (block.type === "image" && block.source) {
       const source = block.source;
       if (source.type === "base64" && source.data) {
@@ -779,6 +789,12 @@ const server = http.createServer((req, res) => {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "Invalid JSON" } }));
         return;
+      }
+
+      const thinkingNotice = thinkingCompatibilityNotice(parsed);
+      if (thinkingNotice) {
+        console.warn(`[KIRO] ${thinkingNotice}`);
+        res.setHeader("x-kiro-proxy-thinking", "unsupported-by-upstream");
       }
 
       let tokenData;

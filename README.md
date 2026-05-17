@@ -313,7 +313,7 @@ Run both simultaneously if you need both APIs.
 ## Limits
 
 - **Vision / images**: supports Anthropic `image` blocks with `source.type: "base64"` or remote `source.type: "url"`; formats: `jpeg`, `png`, `gif`, `webp`, `bmp`
-- **Extended thinking** (Opus 4.7 adaptive thinking): not exposed as `thinking` blocks
+- **Extended thinking**: `thinking: { "type": "enabled" }` requests are accepted in compatibility mode, but Kiro does not expose signed Anthropic `thinking` / `signature_delta` blocks. Responses include normal text/tool blocks and the `x-kiro-proxy-thinking: unsupported-by-upstream` header.
 - **Rate limits**: whatever Kiro's credit pool allows
 - **Prompt caching blocks** (`cache_control`): accepted but not propagated (Kiro has its own server-side caching)
 
