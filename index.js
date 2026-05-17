@@ -272,6 +272,83 @@ const VALID_MODELS = new Set([
   "deepseek-3.2","minimax-m2.5","minimax-m2.1","qwen3-coder-next","glm-5"
 ]);
 
+const MODEL_CONTEXT_WINDOW = {
+  "auto":              1000000,
+  "claude-opus-4.7":   1000000,
+  "claude-opus-4.6":   1000000,
+  "claude-sonnet-4.6": 1000000,
+  "claude-opus-4.5":   200000,
+  "claude-sonnet-4.5": 200000,
+  "claude-sonnet-4":   200000,
+  "claude-haiku-4.5":  200000,
+  "claude-haiku-4":    200000,
+  "deepseek-3.2":      164000,
+  "minimax-m2.5":      196000,
+  "minimax-m2.1":      196000,
+  "qwen3-coder-next":  256000,
+  "glm-5":             200000
+};
+
+function contextWindowFor(model) {
+  return MODEL_CONTEXT_WINDOW[model] || 200000;
+}
+
+function estimateTokens(value) {
+  if (!value) return 0;
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function estimateAnthropicContentTokens(content) {
+  if (content == null) return 0;
+  if (typeof content === "string") return estimateTokens(content);
+  if (!Array.isArray(content)) return estimateTokens(content);
+
+  let total = 0;
+  for (const block of content) {
+    if (!block) continue;
+    if (typeof block === "string") { total += estimateTokens(block); continue; }
+    if (block.type === "text") total += estimateTokens(block.text || "");
+    else if (block.type === "image") total += 256;
+    else if (block.type === "tool_use") total += estimateTokens(block.name || "") + estimateTokens(block.input || {});
+    else if (block.type === "tool_result") total += estimateTokens(block.content || "");
+    else total += estimateTokens(block);
+  }
+  return total;
+}
+
+function estimateAnthropicPromptTokens(body) {
+  if (!body) return 0;
+  let total = estimateAnthropicContentTokens(body.system || "");
+  for (const msg of body.messages || []) total += estimateAnthropicContentTokens(msg.content);
+  for (const tool of body.tools || []) {
+    total += estimateTokens(tool.name || "");
+    total += estimateTokens(tool.description || "");
+    total += estimateTokens(tool.input_schema || {});
+  }
+  return total;
+}
+
+function buildAnthropicUsage(model, body, outputText, ctxPct) {
+  const output = estimateTokens(outputText || "");
+  let input;
+  if (typeof ctxPct === "number" && ctxPct >= 0) {
+    const totalFromPct = Math.max(output, Math.round((ctxPct / 100) * contextWindowFor(model)));
+    input = Math.max(0, totalFromPct - output);
+  } else {
+    input = estimateAnthropicPromptTokens(body);
+  }
+  return { input_tokens: input, output_tokens: output };
+}
+
+function buildKiroRequestTooLargeHint(body, outgoingBytes, historyLen) {
+  const bodyLc = String(body || "").toLowerCase();
+  if ((outgoingBytes > 900 * 1024 || historyLen > 400) && bodyLc.includes("improperly formed")) {
+    return `Kiro rejected the request as too large (history=${historyLen} messages, ${Math.round(outgoingBytes / 1024)}KB). Start a new chat, or lower model_auto_compact_token_limit in your client config.`;
+  }
+  return null;
+}
+
 function normalizeModel(m) {
   if (!m) return "auto";
   if (VALID_MODELS.has(m)) return m;
@@ -630,10 +707,15 @@ async function sendWithRetry(parsed, tokenData, instructionsHeader) {
       console.error(`[KIRO] ${statusCode} (${cls.reason}) model=${tryModel} attempt=${attempt}: ${body.slice(0,180)}`);
 
       if (statusCode === 400) {
+        const outgoingBytes = Buffer.byteLength(bodyStr);
+        const historyLen = kiroReq?.conversationState?.history?.length || 0;
+        console.error(`[KIRO]   outgoing=${outgoingBytes}B, history=${historyLen} entries`);
         try {
           const dumpPath = path.join(DUMP_DIR, `kiro-proxy-anthropic-400-${Date.now()}.json`);
-          fs.writeFileSync(dumpPath, JSON.stringify({ incoming: parsed, err: body, model: tryModel }, null, 2));
+          fs.writeFileSync(dumpPath, JSON.stringify({ incoming: parsed, outgoing: kiroReq, err: body, model: tryModel, outgoingBytes, historyLen }, null, 2));
         } catch {}
+        const requestTooLargeHint = buildKiroRequestTooLargeHint(body, outgoingBytes, historyLen);
+        if (requestTooLargeHint) return { ok: false, statusCode, body: requestTooLargeHint, usedModel: tryModel };
       }
 
       if (!cls.retryable) return { ok: false, statusCode, body, usedModel: tryModel };
@@ -723,12 +805,14 @@ const server = http.createServer((req, res) => {
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" });
         const sendEvent = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-        sendEvent("message_start", { type: "message_start", message: { id: msgId, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+        sendEvent("message_start", { type: "message_start", message: { id: msgId, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: estimateAnthropicPromptTokens(parsed), output_tokens: 0 } } });
 
         const parser = new EventStreamParser();
         let textBlockIndex = -1, textBlockStarted = false;
         const toolBlocks = new Map();
         let blockCounter = 0, stopReason = "end_turn";
+        let outputForUsage = "";
+        let ctxPct = null;
 
         proxyRes.on("data", (chunk) => {
           for (const e of parser.feed(chunk)) {
@@ -741,6 +825,7 @@ const server = http.createServer((req, res) => {
                     sendEvent("content_block_start", { type: "content_block_start", index: textBlockIndex, content_block: { type: "text", text: "" } });
                     textBlockStarted = true;
                   }
+                  outputForUsage += d.content;
                   sendEvent("content_block_delta", { type: "content_block_delta", index: textBlockIndex, delta: { type: "text_delta", text: d.content } });
                 }
               } catch {}
@@ -755,17 +840,21 @@ const server = http.createServer((req, res) => {
                   stopReason = "tool_use";
                 }
                 if (d.input !== undefined && d.input !== "") {
+                  outputForUsage += String(d.input);
                   sendEvent("content_block_delta", { type: "content_block_delta", index: toolBlocks.get(d.toolUseId).index, delta: { type: "input_json_delta", partial_json: d.input } });
                 }
                 if (d.stop) sendEvent("content_block_stop", { type: "content_block_stop", index: toolBlocks.get(d.toolUseId).index });
               } catch {}
+            } else if (e.type === "contextUsageEvent") {
+              try { const d = JSON.parse(e.payload); if (typeof d.contextUsagePercentage === "number") ctxPct = d.contextUsagePercentage; } catch {}
             }
           }
         });
 
         proxyRes.on("end", () => {
           if (textBlockStarted) sendEvent("content_block_stop", { type: "content_block_stop", index: textBlockIndex });
-          sendEvent("message_delta", { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 0 } });
+          const usage = buildAnthropicUsage(model, parsed, outputForUsage, ctxPct);
+          sendEvent("message_delta", { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: usage.output_tokens } });
           sendEvent("message_stop", { type: "message_stop" });
           res.end();
         });
@@ -780,6 +869,7 @@ const server = http.createServer((req, res) => {
           const events = parser.feed(Buffer.concat(chunks));
           const textParts = [];
           const toolCallsById = new Map();
+          let ctxPct = null;
 
           for (const e of events) {
             if (e.type === "assistantResponseEvent") {
@@ -790,6 +880,8 @@ const server = http.createServer((req, res) => {
                 if (!toolCallsById.has(d.toolUseId)) toolCallsById.set(d.toolUseId, { id: d.toolUseId, name: d.name, parts: [] });
                 if (d.input !== undefined) toolCallsById.get(d.toolUseId).parts.push(d.input);
               } catch {}
+            } else if (e.type === "contextUsageEvent") {
+              try { const d = JSON.parse(e.payload); if (typeof d.contextUsagePercentage === "number") ctxPct = d.contextUsagePercentage; } catch {}
             }
           }
 
@@ -800,8 +892,10 @@ const server = http.createServer((req, res) => {
             content.push({ type: "tool_use", id: tc.id, name: tc.name, input });
           }
 
+          const outputForUsage = textParts.join("") + [...toolCallsById.values()].map(tc => tc.parts.join("")).join("");
+          const usage = buildAnthropicUsage(model, parsed, outputForUsage, ctxPct);
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ id: msgId, type: "message", role: "assistant", model, content, stop_reason: toolCallsById.size > 0 ? "tool_use" : "end_turn", stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } }));
+          res.end(JSON.stringify({ id: msgId, type: "message", role: "assistant", model, content, stop_reason: toolCallsById.size > 0 ? "tool_use" : "end_turn", stop_sequence: null, usage }));
         });
       }
     });
