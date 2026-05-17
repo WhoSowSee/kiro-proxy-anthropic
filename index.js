@@ -52,6 +52,7 @@ function backoff(attempt) {
 }
 
 function classifyError(statusCode, body) {
+  if (statusCode === 401 || statusCode === 403) return { retryable: true, capacity: false, auth: true, reason: `${statusCode}` };
   if (statusCode === 429) return { retryable: true, capacity: true, reason: "429" };
   if (statusCode >= 500) return { retryable: true, capacity: false, reason: `${statusCode}` };
   if (statusCode === 400) {
@@ -60,6 +61,8 @@ function classifyError(statusCode, body) {
       const t = (j.__type || j.type || "").toLowerCase();
       const m = (j.message || "").toLowerCase();
       if (t.includes("throttl")) return { retryable: true, capacity: true, reason: "throttling" };
+      if (t.includes("expiredtoken") || t.includes("unauthorized") || t.includes("accessdenied") || (m.includes("token") && m.includes("expired")))
+        return { retryable: true, capacity: false, auth: true, reason: "expired" };
       if (m.includes("insufficient_model_capacity") || m.includes("high traffic") || m.includes("try again"))
         return { retryable: true, capacity: true, reason: "capacity" };
     } catch {}
@@ -72,13 +75,37 @@ function classifyError(statusCode, body) {
 // ─────────────────────────────────────────────────────────────
 const DB_PATH = process.env.KIRO_DB_PATH || (() => {
   const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
-  if (process.platform === "win32")
-    return path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "kiro-cli", "data.sqlite3");
-  const xdg = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
-  return path.join(xdg, "kiro-cli", "data.sqlite3");
+  const candidates = [];
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    candidates.push(
+      path.join(localAppData, "Kiro-Cli", "data.sqlite3"),
+      path.join(localAppData, "kiro-cli", "data.sqlite3"),
+      path.join(appData, "kiro-cli", "data.sqlite3"),
+      path.join(appData, "Kiro-Cli", "data.sqlite3")
+    );
+  } else if (process.platform === "darwin") {
+    const xdg = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
+    candidates.push(
+      path.join(xdg, "kiro-cli", "data.sqlite3"),
+      path.join(home, "Library", "Application Support", "kiro-cli", "data.sqlite3"),
+      path.join(home, "Library", "Application Support", "Kiro-Cli", "data.sqlite3")
+    );
+  } else {
+    const xdg = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
+    candidates.push(path.join(xdg, "kiro-cli", "data.sqlite3"));
+  }
+  try {
+    for (const c of candidates) if (fs.existsSync(c)) return c;
+  } catch {}
+  return candidates[0];
 })();
 
 const DUMP_DIR = process.env.KIRO_DUMP_DIR || os.tmpdir();
+const REFRESH_SKEW_MS = parseInt(process.env.KIRO_REFRESH_SKEW_MS || `${5 * 60 * 1000}`);
+let tokenCache = null;
+let inflightRefresh = null;
 
 function kiroOsName() {
   if (process.platform === "win32") return "windows";
@@ -86,12 +113,122 @@ function kiroOsName() {
   return "linux";
 }
 
-function getToken() {
+function loadTokenFromDb() {
   const db = new Database(DB_PATH, { readonly: true });
   const row = db.prepare("SELECT value FROM auth_kv WHERE key='kirocli:social:token'").get();
   db.close();
-  if (!row) throw new Error("No token in Kiro DB. Run: kiro-cli login");
-  return JSON.parse(row.value);
+  if (!row) throw new Error(`No token in Kiro DB (${DB_PATH}). Run: kiro-cli login`);
+  const j = JSON.parse(row.value);
+  const exp = j.expires_at ? Date.parse(j.expires_at) : 0;
+  return {
+    access_token: j.access_token,
+    refresh_token: j.refresh_token,
+    profile_arn: j.profile_arn,
+    provider: j.provider || "social",
+    expires_at_ms: Number.isFinite(exp) ? exp : 0,
+    client_id: j.client_id,
+    client_secret: j.client_secret,
+    region: j.region || "us-east-1"
+  };
+}
+
+function saveTokenToDb(tok) {
+  try {
+    const db = new Database(DB_PATH);
+    const value = JSON.stringify({
+      access_token: tok.access_token,
+      expires_at: new Date(tok.expires_at_ms).toISOString(),
+      refresh_token: tok.refresh_token,
+      provider: tok.provider,
+      profile_arn: tok.profile_arn,
+      ...(tok.client_id ? { client_id: tok.client_id } : {}),
+      ...(tok.client_secret ? { client_secret: tok.client_secret } : {}),
+      ...(tok.region ? { region: tok.region } : {})
+    });
+    db.prepare("UPDATE auth_kv SET value = ? WHERE key = 'kirocli:social:token'").run(value);
+    db.close();
+  } catch (e) {
+    console.error(`[KIRO] failed to persist refreshed token to DB: ${e.message}`);
+  }
+}
+
+function httpsPostJson(hostname, requestPath, payload) {
+  const body = JSON.stringify(payload);
+  const opts = {
+    hostname, port: 443, path: requestPath, method: "POST",
+    headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) }
+  };
+  return new Promise((resolve, reject) => {
+    const req = https.request(opts, (res) => {
+      const chunks = [];
+      res.on("data", c => chunks.push(c));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString();
+        if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 300)}`));
+        try { resolve(JSON.parse(raw)); } catch (e) { reject(new Error(`bad JSON from refresh: ${e.message}`)); }
+      });
+    });
+    req.on("error", reject);
+    req.setTimeout(15000, () => req.destroy(new Error("refresh timeout")));
+    req.write(body);
+    req.end();
+  });
+}
+
+async function refreshAccessToken(cur) {
+  const provider = (cur.provider || "").toLowerCase();
+  const isOidc = provider === "iam-identity-center" || provider === "builder-id" || provider === "idc" || !!cur.client_id;
+  let j;
+  if (isOidc) {
+    if (!cur.client_id || !cur.client_secret) {
+      throw new Error("OIDC refresh requires client_id/client_secret in token record");
+    }
+    j = await httpsPostJson(`oidc.${cur.region || "us-east-1"}.amazonaws.com`, "/token", {
+      clientId: cur.client_id,
+      clientSecret: cur.client_secret,
+      refreshToken: cur.refresh_token,
+      grantType: "refresh_token"
+    });
+  } else {
+    j = await httpsPostJson("prod.us-east-1.auth.desktop.kiro.dev", "/refreshToken", {
+      refreshToken: cur.refresh_token
+    });
+  }
+
+  const accessToken = j.accessToken || j.access_token;
+  const refreshToken = j.refreshToken || j.refresh_token || cur.refresh_token;
+  const expiresIn = Number(j.expiresIn || j.expires_in || 3600);
+  if (!accessToken) throw new Error(`refresh returned no accessToken: ${JSON.stringify(j).slice(0, 200)}`);
+
+  const next = {
+    ...cur,
+    access_token: accessToken,
+    refresh_token: refreshToken,
+    expires_at_ms: Date.now() + expiresIn * 1000
+  };
+  saveTokenToDb(next);
+  const secondsLeft = Math.round((next.expires_at_ms - Date.now()) / 1000);
+  console.log(`[KIRO] token refreshed (provider=${cur.provider}), expires in ${secondsLeft}s`);
+  return next;
+}
+
+async function getToken(forceRefresh = false) {
+  if (!tokenCache) tokenCache = loadTokenFromDb();
+  const mustRefresh = forceRefresh || (tokenCache.expires_at_ms && tokenCache.expires_at_ms - Date.now() < REFRESH_SKEW_MS);
+  if (!mustRefresh) return tokenCache;
+  if (inflightRefresh) return inflightRefresh;
+
+  inflightRefresh = (async () => {
+    try {
+      try { tokenCache = loadTokenFromDb(); } catch {}
+      if (!forceRefresh && tokenCache.expires_at_ms - Date.now() >= REFRESH_SKEW_MS) return tokenCache;
+      tokenCache = await refreshAccessToken(tokenCache);
+      return tokenCache;
+    } finally {
+      inflightRefresh = null;
+    }
+  })();
+  return inflightRefresh;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -468,6 +605,7 @@ async function sendWithRetry(parsed, tokenData, instructionsHeader) {
   const requestedModel = normalizeModel(parsed.model);
   const chain = fallbackFor(requestedModel);
   let lastErr = null;
+  let authRefreshUsed = false;
 
   for (let modelIdx = 0; modelIdx < chain.length; modelIdx++) {
     const tryModel = chain[modelIdx];
@@ -499,6 +637,15 @@ async function sendWithRetry(parsed, tokenData, instructionsHeader) {
       }
 
       if (!cls.retryable) return { ok: false, statusCode, body, usedModel: tryModel };
+      if (cls.auth && !authRefreshUsed) {
+        authRefreshUsed = true;
+        console.warn(`[KIRO] ${cls.reason} -> forcing token refresh`);
+        try { tokenData = await getToken(true); } catch (e) {
+          console.error(`[KIRO] forced refresh failed: ${e.message}`);
+          return { ok: false, statusCode, body, usedModel: tryModel };
+        }
+        continue;
+      }
       if (cls.capacity) capacityStrikes++;
       if (cls.capacity && capacityStrikes >= FALLBACK_AFTER && modelIdx < chain.length - 1) {
         console.warn(`[KIRO] capacity exhausted on ${tryModel}, falling back to ${chain[modelIdx+1]}`);
@@ -553,7 +700,7 @@ const server = http.createServer((req, res) => {
       }
 
       let tokenData;
-      try { tokenData = getToken(); } catch (e) {
+      try { tokenData = await getToken(); } catch (e) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: e.message } }));
         return;

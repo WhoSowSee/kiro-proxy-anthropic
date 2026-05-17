@@ -51,6 +51,7 @@ Details, environment overrides, uninstall: see [install/README.md](install/READM
 - ✅ Multi-turn history with Anthropic `content` arrays
 - ✅ Model aliases — `claude-opus-4-5-20250514` maps to Kiro's `claude-opus-4.5`, etc.
 - ✅ Bearer auth read directly from Kiro's local SQLite — no re-login
+- ✅ Automatic Kiro token refresh before expiry and once on upstream 401/403
 
 ## Models
 
@@ -75,8 +76,8 @@ Also accepts Anthropic-style dated IDs (`claude-sonnet-4-5-20250514`, `claude-op
 - Kiro CLI logged in (`kiro-cli login`). Get it from [kiro.dev](https://kiro.dev).
 - **Linux, macOS, Windows** — all supported. Kiro SQLite path is auto-detected:
   - Linux: `$XDG_DATA_HOME/kiro-cli/data.sqlite3` or `~/.local/share/kiro-cli/data.sqlite3`
-  - macOS: `~/.local/share/kiro-cli/data.sqlite3`
-  - Windows: `%APPDATA%\kiro-cli\data.sqlite3`
+  - macOS: `~/.local/share/kiro-cli/data.sqlite3` or `~/Library/Application Support/kiro-cli/data.sqlite3`
+  - Windows: `%LOCALAPPDATA%\Kiro-Cli\data.sqlite3`, `%LOCALAPPDATA%\kiro-cli\data.sqlite3`, or `%APPDATA%\kiro-cli\data.sqlite3`
   - Override with `KIRO_DB_PATH`.
 
 ## Install
@@ -221,11 +222,13 @@ systemctl --user enable --now kiro-proxy-anthropic
 
 ## Token refresh
 
-Kiro tokens expire ~1h; any `kiro-cli` call refreshes them:
+Kiro access tokens expire roughly hourly. The proxy refreshes them automatically
+when they are within 5 minutes of expiry, persists the refreshed token back to
+the Kiro SQLite DB, and retries once with a forced refresh if upstream returns
+401/403 or an expired-token error.
 
-```cron
-*/45 * * * * /path/to/kiro-cli chat --no-interactive "ping" >/dev/null 2>&1
-```
+No cron job is required. Configure the refresh window with
+`KIRO_REFRESH_SKEW_MS`.
 
 ## Custom system instructions
 
@@ -322,6 +325,7 @@ Run both simultaneously if you need both APIs.
 | `KIRO_DB_PATH` | auto | Override path to Kiro CLI SQLite DB. |
 | `KIRO_DUMP_DIR` | `os.tmpdir()` | Where 400-error debug dumps are written. |
 | `KIRO_PROXY_INSTRUCTIONS_CONFIG` | auto | Path to custom `system-instructions.json`. |
+| `KIRO_REFRESH_SKEW_MS` | `300000` | Refresh Kiro access token this many ms before expiry. |
 | `KIRO_IMAGE_FETCH` | `1` | Set to `0` to disable fetching remote image URLs. |
 | `KIRO_IMAGE_MAX_BYTES` | `20971520` | Max bytes per image (20 MB default). |
 | `KIRO_IMAGE_FETCH_TIMEOUT_MS` | `10000` | Timeout for a single remote image fetch. |
