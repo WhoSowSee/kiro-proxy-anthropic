@@ -349,6 +349,77 @@ function buildKiroRequestTooLargeHint(body, outgoingBytes, historyLen) {
   return null;
 }
 
+// Patch 4: When AWS returns "Improperly formed request", scan the outgoing
+// payload for the structural problems we know cause it and return a short
+// human-readable diagnosis. Runs only on 400, so it's fine to be O(history).
+function diagnoseImproperlyFormed(kiroReq) {
+  const issues = [];
+  try {
+    const cs = kiroReq && kiroReq.conversationState;
+    const history = (cs && cs.history) || [];
+    const current = cs && cs.currentMessage;
+
+    const findPair = (declaredIds, nextEntry) => {
+      const ctx = nextEntry && nextEntry.userInputMessage && nextEntry.userInputMessage.userInputMessageContext;
+      const have = new Set((ctx && Array.isArray(ctx.toolResults) ? ctx.toolResults : [])
+        .map(r => r && r.toolUseId).filter(Boolean));
+      const missing = declaredIds.filter(id => !have.has(id));
+      const orphans = ctx && Array.isArray(ctx.toolResults)
+        ? ctx.toolResults.filter(r => r && r.toolUseId && !declaredIds.includes(r.toolUseId)).map(r => r.toolUseId)
+        : [];
+      return { missing, orphans };
+    };
+
+    for (let i = 0; i < history.length; i++) {
+      const asst = history[i] && history[i].assistantResponseMessage;
+      if (!asst || !Array.isArray(asst.toolUses) || asst.toolUses.length === 0) continue;
+      const declared = asst.toolUses.map(t => t.toolUseId).filter(Boolean);
+      const next = history[i + 1] || (i === history.length - 1 ? current : null);
+      const { missing, orphans } = findPair(declared, next);
+      if (missing.length) issues.push(`history[${i}] assistant.toolUses missing toolResults for: ${missing.join(", ")}`);
+      if (orphans.length) issues.push(`history[${i + 1}] userInputMessage has orphan toolResults: ${orphans.join(", ")}`);
+    }
+
+    // Walk every userInputMessage and check for empty/blank tool_result content.
+    const checkUim = (label, uim) => {
+      const trs = uim && uim.userInputMessageContext && uim.userInputMessageContext.toolResults;
+      if (!Array.isArray(trs)) return;
+      for (const tr of trs) {
+        if (!tr || !tr.toolUseId) { issues.push(`${label} toolResult without toolUseId`); continue; }
+        const c = tr.content;
+        if (!Array.isArray(c) || c.length === 0) { issues.push(`${label} toolResult ${tr.toolUseId} has empty content[]`); continue; }
+        for (const part of c) {
+          if (!part || typeof part !== "object") { issues.push(`${label} toolResult ${tr.toolUseId} has non-object content part`); continue; }
+          if (part.json === undefined || part.json === null) issues.push(`${label} toolResult ${tr.toolUseId} has null/undefined .json`);
+        }
+      }
+    };
+    for (let i = 0; i < history.length; i++) {
+      checkUim(`history[${i}]`, history[i] && history[i].userInputMessage);
+    }
+    checkUim("currentMessage", current && current.userInputMessage);
+
+    // Images on currentMessage / history must have format + source.bytes.
+    const checkImages = (label, uim) => {
+      if (!uim || !Array.isArray(uim.images)) return;
+      for (let k = 0; k < uim.images.length; k++) {
+        const img = uim.images[k];
+        if (!img || !img.format) issues.push(`${label} images[${k}] missing format`);
+        if (!img || !img.source || typeof img.source.bytes !== "string" || !img.source.bytes) {
+          issues.push(`${label} images[${k}] missing source.bytes`);
+        }
+      }
+    };
+    for (let i = 0; i < history.length; i++) {
+      checkImages(`history[${i}]`, history[i] && history[i].userInputMessage);
+    }
+    checkImages("currentMessage", current && current.userInputMessage);
+  } catch (e) {
+    issues.push(`diagnose threw: ${e.message}`);
+  }
+  return issues;
+}
+
 function thinkingCompatibilityNotice(body) {
   if (body?.thinking?.type === "enabled") {
     return "Kiro upstream does not expose Anthropic thinking blocks; answering without signed thinking content.";
@@ -538,8 +609,19 @@ function flattenAnthropicContent(content) {
     else if (block.type === "tool_result") {
       let rc;
       if (typeof block.content === "string") rc = block.content;
-      else if (Array.isArray(block.content)) rc = block.content.map(c => c.type === "text" ? c.text : JSON.stringify(c)).join("\n");
+      else if (Array.isArray(block.content)) {
+        if (block.content.length === 0) rc = "";
+        else rc = block.content.map(c => {
+          if (!c) return "";
+          if (c.type === "text") return c.text || "";
+          return JSON.stringify(c);
+        }).join("\n");
+      }
+      else if (block.content == null) rc = "";
       else rc = JSON.stringify(block.content);
+      // Patch 2: AWS CodeWhisperer rejects empty/blank tool_result content with
+      // "Improperly formed request". Normalize anything empty to a placeholder.
+      if (rc == null || rc === "" || rc === "[]" || rc === "{}") rc = "(no output)";
       toolResults.push({ tool_use_id: block.tool_use_id, content: rc, is_error: !!block.is_error });
     }
   }
@@ -547,6 +629,40 @@ function flattenAnthropicContent(content) {
 }
 
 function tryParseJson(s) { try { return JSON.parse(s); } catch { return { result: s }; } }
+
+// Patch 2: Build a CodeWhisperer-safe tool_result content payload.
+// AWS rejects { json: undefined } / { json: null } as "Improperly formed request".
+function safeToolResultContent(rawContent) {
+  if (rawContent == null || rawContent === "") return [{ json: { result: "(no output)" } }];
+  const parsed = tryParseJson(rawContent);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    // Drop undefined values that JSON.stringify would silently strip.
+    const clean = {};
+    let hasKey = false;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === undefined) continue;
+      clean[k] = v;
+      hasKey = true;
+    }
+    if (!hasKey) return [{ json: { result: String(rawContent) } }];
+    return [{ json: clean }];
+  }
+  return [{ json: { result: String(rawContent ?? "") } }];
+}
+
+// Patch 1+3: Synthesize a stand-in tool_result for an orphaned tool_use id.
+// Used when an assistant turn declared tool_use IDs that the next user turn
+// never answered (e.g. user aborted the tool call, /compact dropped the result,
+// proxy retry replayed history). AWS CodeWhisperer requires every assistant
+// toolUseId to have a paired toolResult in the very next userInputMessage —
+// otherwise the whole request fails validation with "Improperly formed request".
+function synthesizeMissingToolResult(toolUseId) {
+  return {
+    toolUseId,
+    content: [{ json: { result: "(no result: tool call was interrupted)" } }],
+    status: "error"
+  };
+}
 
 function normalizeToolUseId(id) {
   if (!id) return `tooluse_${crypto.randomBytes(10).toString("hex")}`;
@@ -566,6 +682,129 @@ function lastAssistantToolIds(history) {
 
 function filterOrphanToolResults(results, validIds) {
   return results.filter(r => validIds.has(r.toolUseId));
+}
+
+// Patch 1+3: Walk the assembled history and ensure every assistant turn that
+// declared toolUses[] is followed by a userInputMessage whose
+// userInputMessageContext.toolResults[] contains a result for *each* of those
+// toolUseIds. Missing pairs are filled with synthesized "(interrupted)" stubs,
+// extra orphan results are stripped. Without this, a single aborted tool call
+// earlier in the chat poisons every subsequent request with HTTP 400
+// "Improperly formed request" from AWS CodeWhisperer.
+function reconcileToolPairs(history) {
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[i];
+    const assistant = entry && entry.assistantResponseMessage;
+    if (!assistant || !Array.isArray(assistant.toolUses) || assistant.toolUses.length === 0) continue;
+
+    const declaredIds = assistant.toolUses.map(t => t.toolUseId).filter(Boolean);
+    if (!declaredIds.length) continue;
+
+    const next = history[i + 1];
+    const nextUim = next && next.userInputMessage;
+
+    if (!nextUim) {
+      // Assistant declared tool_use but there is no following user turn at all.
+      // Insert a synthetic user turn with stub results so AWS validation passes.
+      const stubs = declaredIds.map(id => synthesizeMissingToolResult(id));
+      history.splice(i + 1, 0, {
+        userInputMessage: {
+          content: "",
+          userInputMessageContext: { toolResults: stubs },
+          origin: "KIRO_CLI",
+          modelId: assistant.__kiroModelId || "auto"
+        }
+      });
+      continue;
+    }
+
+    const ctx = nextUim.userInputMessageContext = nextUim.userInputMessageContext || {};
+    const existing = Array.isArray(ctx.toolResults) ? ctx.toolResults : [];
+    const have = new Set(existing.map(r => r && r.toolUseId).filter(Boolean));
+    const declaredSet = new Set(declaredIds);
+
+    // Drop orphan tool_results that don't match any declared id.
+    const kept = existing.filter(r => r && declaredSet.has(r.toolUseId));
+
+    // Append stubs for declared ids that have no matching tool_result.
+    for (const id of declaredIds) {
+      if (!have.has(id)) kept.push(synthesizeMissingToolResult(id));
+    }
+
+    if (kept.length) ctx.toolResults = kept;
+    else delete ctx.toolResults;
+  }
+  return history;
+}
+
+// Patch 5: AWS CodeWhisperer rejects consecutive userInputMessage entries in
+// history (no assistant between them). This can happen when Claude Code sends
+// a system-reminder as a separate user message, or after /compact merges turns.
+// Merge adjacent user entries by concatenating content and combining toolResults.
+function mergeAdjacentUsers(history) {
+  let i = 0;
+  while (i < history.length - 1) {
+    const curr = history[i], next = history[i + 1];
+    if (curr.userInputMessage && next.userInputMessage) {
+      const u1 = curr.userInputMessage, u2 = next.userInputMessage;
+      const merged = u1.content && u2.content ? u1.content + "\n\n" + u2.content : u1.content || u2.content || "";
+      const ctx1 = u1.userInputMessageContext || {}, ctx2 = u2.userInputMessageContext || {};
+      const trs = [...(ctx1.toolResults || []), ...(ctx2.toolResults || [])];
+      const tools = ctx1.tools || ctx2.tools;
+      const imgs = [...(u1.images || []), ...(u2.images || [])];
+      const mergedCtx = { ...ctx1, ...ctx2 };
+      if (trs.length) mergedCtx.toolResults = trs; else delete mergedCtx.toolResults;
+      if (tools) mergedCtx.tools = tools;
+      u1.content = merged;
+      u1.userInputMessageContext = mergedCtx;
+      if (imgs.length) u1.images = imgs; else delete u1.images;
+      history.splice(i + 1, 1);
+    } else { i++; }
+  }
+  return history;
+}
+
+// Patch 6: If the last history entry is a userInputMessage and currentMessage
+// is also a userInputMessage, merge them. AWS requires assistant between users.
+function mergeLastUserIntoCurrent(history, currentMessage) {
+  if (!history.length || !currentMessage?.userInputMessage) return;
+  const last = history[history.length - 1];
+  if (!last.userInputMessage) return;
+  const u1 = last.userInputMessage, u2 = currentMessage.userInputMessage;
+  const merged = u1.content && u2.content ? u1.content + "\n\n" + u2.content : u1.content || u2.content || "";
+  const ctx1 = u1.userInputMessageContext || {}, ctx2 = u2.userInputMessageContext || {};
+  const trs = [...(ctx1.toolResults || []), ...(ctx2.toolResults || [])];
+  const tools = ctx2.tools || ctx1.tools;
+  const imgs = [...(u1.images || []), ...(u2.images || [])];
+  const mergedCtx = { ...ctx1, ...ctx2 };
+  if (trs.length) mergedCtx.toolResults = trs; else delete mergedCtx.toolResults;
+  if (tools) mergedCtx.tools = tools;
+  u2.content = merged;
+  u2.userInputMessageContext = mergedCtx;
+  if (imgs.length) u2.images = imgs; else delete u2.images;
+  history.pop();
+}
+
+// Patch 7: AWS CodeWhisperer rejects userInputMessageContext.toolResults that
+// contain duplicate toolUseIds. Claude Code can send the same tool_result
+// twice (e.g. on retry, or when both an error and a success arrive for the
+// same tool_use). Dedupe by toolUseId, preferring the entry with status
+// "success" if present (otherwise keep the last one).
+function dedupeToolResults(uim) {
+  if (!uim) return;
+  const ctx = uim.userInputMessageContext;
+  const trs = ctx && Array.isArray(ctx.toolResults) ? ctx.toolResults : null;
+  if (!trs || trs.length < 2) return;
+  const byId = new Map();
+  for (const tr of trs) {
+    if (!tr || !tr.toolUseId) continue;
+    const prev = byId.get(tr.toolUseId);
+    if (!prev) { byId.set(tr.toolUseId, tr); continue; }
+    // Prefer success over error; otherwise keep the latest one (overwrite).
+    if (prev.status === "success") continue;
+    byId.set(tr.toolUseId, tr);
+  }
+  ctx.toolResults = [...byId.values()];
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -600,7 +839,7 @@ function anthropicToKiro(body, overrideModel, instructionsHeader) {
       if (pendingUserMessage) { history.push({ userInputMessage: pendingUserMessage }); pendingUserMessage = null; }
       if (toolResults.length) {
         for (const tr of toolResults)
-          pendingToolResults.push({ toolUseId: normalizeToolUseId(tr.tool_use_id), content: [{ json: tryParseJson(tr.content) }], status: tr.is_error ? "error" : "success" });
+          pendingToolResults.push({ toolUseId: normalizeToolUseId(tr.tool_use_id), content: safeToolResultContent(tr.content), status: tr.is_error ? "error" : "success" });
       }
       if (text || images.length) {
         pendingUserMessage = { content: text, userInputMessageContext: {}, origin: "KIRO_CLI", modelId: model };
@@ -655,6 +894,45 @@ function anthropicToKiro(body, overrideModel, instructionsHeader) {
   // ── Persona history injection ──
   // (disabled — causes 400 on Kiro API)
   // TODO: inject persona through alternate mechanism
+
+  // Patch 1+3: After assembling history + currentMessage, walk the timeline
+  // one more time and fill any unpaired assistant tool_use ids with stub
+  // tool_results so AWS validation accepts the request.
+  reconcileToolPairs(history);
+
+  // Special case: the *last* history entry is an assistantResponseMessage with
+  // toolUses[]. The pair for those ids lives in `currentMessage`, not in
+  // history — so reconcileToolPairs can't see it. Fix it manually.
+  if (history.length > 0 && currentMessage && currentMessage.userInputMessage) {
+    const lastEntry = history[history.length - 1];
+    const lastAsst = lastEntry && lastEntry.assistantResponseMessage;
+    if (lastAsst && Array.isArray(lastAsst.toolUses) && lastAsst.toolUses.length > 0) {
+      const declared = lastAsst.toolUses.map(t => t.toolUseId).filter(Boolean);
+      const ctx = currentMessage.userInputMessage.userInputMessageContext =
+        currentMessage.userInputMessage.userInputMessageContext || {};
+      const existing = Array.isArray(ctx.toolResults) ? ctx.toolResults : [];
+      const declaredSet = new Set(declared);
+      const have = new Set(existing.map(r => r && r.toolUseId).filter(Boolean));
+      const kept = existing.filter(r => r && declaredSet.has(r.toolUseId));
+      for (const id of declared) {
+        if (!have.has(id)) kept.push(synthesizeMissingToolResult(id));
+      }
+      if (kept.length) ctx.toolResults = kept;
+    }
+  }
+
+  // Patch 5+6: AWS rejects consecutive user turns. Merge adjacent users in
+  // history, and merge a trailing user-history entry into currentMessage.
+  mergeAdjacentUsers(history);
+  mergeLastUserIntoCurrent(history, currentMessage);
+
+  // Patch 7: AWS rejects duplicate toolUseIds in any single toolResults[].
+  // Run dedupe on every userInputMessage after the merges (which can produce
+  // duplicates by concatenating two trs[] lists).
+  for (const h of history) {
+    if (h && h.userInputMessage) dedupeToolResults(h.userInputMessage);
+  }
+  if (currentMessage && currentMessage.userInputMessage) dedupeToolResults(currentMessage.userInputMessage);
 
   return { conversationState: { conversationId: crypto.randomUUID(), history, currentMessage, chatTriggerType: "MANUAL", agentTaskType: "vibe" } };
 }
@@ -720,9 +998,20 @@ async function sendWithRetry(parsed, tokenData, instructionsHeader) {
         const outgoingBytes = Buffer.byteLength(bodyStr);
         const historyLen = kiroReq?.conversationState?.history?.length || 0;
         console.error(`[KIRO]   outgoing=${outgoingBytes}B, history=${historyLen} entries`);
+        let diagnosis = [];
+        if (/improperly\s+formed/i.test(body)) {
+          diagnosis = diagnoseImproperlyFormed(kiroReq);
+          if (diagnosis.length) {
+            console.error(`[KIRO]   diagnosis:`);
+            for (const line of diagnosis) console.error(`[KIRO]     - ${line}`);
+          } else {
+            console.error(`[KIRO]   diagnosis: no structural issues detected (cause may be unsupported field, schema drift, or upstream bug)`);
+          }
+        }
         try {
           const dumpPath = path.join(DUMP_DIR, `kiro-proxy-anthropic-400-${Date.now()}.json`);
-          fs.writeFileSync(dumpPath, JSON.stringify({ incoming: parsed, outgoing: kiroReq, err: body, model: tryModel, outgoingBytes, historyLen }, null, 2));
+          fs.writeFileSync(dumpPath, JSON.stringify({ incoming: parsed, outgoing: kiroReq, err: body, model: tryModel, outgoingBytes, historyLen, diagnosis }, null, 2));
+          console.error(`[KIRO]   dump: ${dumpPath}`);
         } catch {}
         const requestTooLargeHint = buildKiroRequestTooLargeHint(body, outgoingBytes, historyLen);
         if (requestTooLargeHint) return { ok: false, statusCode, body: requestTooLargeHint, usedModel: tryModel };
